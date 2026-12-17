@@ -1,0 +1,52 @@
+{
+  "mode": "monitor",
+  "file": "",
+  "once": false,
+  "daemon": false,
+  "refresh": 1.0,
+  "device": {
+    "vid": 2821,
+    "pid": 7291,
+    "iface": 1,
+    "ep_out": 3,
+    "ep_in": 132,
+    "chunk": 1020,
+    "width": 320,
+    "height": 320
+  },
+  "display": {
+    "jpeg_quality": 90,
+    "rotation": 180
+  },
+  "monitor": {
+    "cpu_device": "k10temp",
+    "cpu_label": "Tctl",
+    "gpu_device": "amdgpu",
+    "gpu_label": "edge",
+    "metric_interval": 1.0,
+    "temp_green": 45.0,
+    "temp_orange": 70.0,
+    "font": "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "font_bold": "/usr/share/fonts/noto/NotoSans-Bold.ttf"
+  },
+  "design": {
+    "title": "TUF LC III 360",
+    "now_playing": true,
+    "clock_24h": false,
+    "bg": "#0d1016",
+    "accent": "#f347ff",
+    "clock_color": "#f0f5fa",
+    "seconds_color": "#3cb4ff",
+    "date_color": "#8296aa",
+    "divider": "#222936",
+    "card_bg": "#161b24",
+    "card_label": "#8296aa",
+    "muted": "#5a6473",
+    "text": "#c8d2dc",
+    "bar": "#3cb4ff",
+    "bar_track": "#1a1f29",
+    "green_color": "#3cc88c",
+    "orange_color": "#ffaa00",
+    "red_color": "#ff5a5a"
+  }
+}

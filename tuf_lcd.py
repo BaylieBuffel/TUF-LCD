@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+"""TUF GAMING LC III 360 ARGB LCD - image/video/monitoring upload from Linux.
+
+Reverse-engineered from Windows-driver USB captures (interface 1, HID,
+interrupt endpoints): ep3 OUT 1024 B / ep4 IN 16 B.
+
+LCD frame burst (per image):
+    pkt 0 : 08 <N> 00 80   N = total chunk count, 0x80 = first packet
+    pkt i : 08 <i> 00 00   i = 1..N-1, 0x00 = continuation
+    payload: 1020 bytes of JPEG per packet (320x320)
+
+The ASUS driver streams frames continuously and keeps an IN4 16-byte
+status poll pending the whole time; without that poll ep3 writes stop
+being accepted after a couple of seconds and the LCD drops the image.
+
+Sources:
+    image                static image
+    --gif FILE           animated GIF
+    --video FILE         video streamed through ffmpeg
+    --monitor            clock + system/monitoring dashboard
+
+Usage:
+    python3 tuf_lcd.py image.jpg
+    python3 tuf_lcd.py anim.gif --gif
+    python3 tuf_lcd.py clip.mp4 --video
+    python3 tuf_lcd.py --monitor
+    python3 tuf_lcd.py --monitor --now-playing
+                                           header shows the current song
+                                           (needs playerctl)
+    python3 tuf_lcd.py --monitor --test
+    python3 tuf_lcd.py --test --once
+    python3 tuf_lcd.py --monitor -d        run in background (detached)
+    python3 tuf_lcd.py --config conf.json  load settings from a JSON config
+                                           (see config_gui.py to edit it)
+"""
+
+import argparse
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+import usb.core
+import usb.util
+from PIL import Image, ImageDraw, ImageFont
+
+VID = 0x0B05
+PID = 0x1C7B
+IFACE = 1
+EP_OUT = 0x03
+EP_IN = 0x84
+CHUNK = 1020
+SIZE = (320, 320)
+
+JPEG_QUALITY = 90
+ROTATION = 180
+
+_FONT = "/usr/share/fonts/noto/NotoSans-Regular.ttf"
+_FONT_BOLD = "/usr/share/fonts/noto/NotoSans-Bold.ttf"
+# used for song titles containing CJK characters, which NotoSans lacks
+_FONT_CJK = "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"
+
+CPU_TEMP_DEVICE = "k10temp"
+CPU_TEMP_LABEL = "Tctl"
+GPU_TEMP_DEVICE = "nvidia"
+GPU_TEMP_LABEL = "gpu_temp"
+VRAM_TOTAL_PATH = "/sys/class/drm/card*/device/vram_total"
+VRAM_USED_PATH = "/sys/class/drm/card*/device/vram_used"
+
+# monitor defaults
+METRIC_INTERVAL = 1.0       # seconds between metric updates
+TEMP_GREEN = 65.0           # °C threshold for green text
+TEMP_ORANGE = 80.0          # °C threshold for orange text
+
+# monitor dashboard design (colors as RGB tuples, hex in config files)
+D_TITLE = "TUF LC III 360"
+D_NOW_PLAYING = True      # header shows "artist - song" while music plays
+D_CLOCK_24H = False
+D_BG = (13, 16, 22)
+D_ACCENT = (255, 170, 0)
+D_CLOCK = (240, 245, 250)
+D_SECONDS = (60, 180, 255)
+D_DATE = (130, 150, 170)
+D_DIVIDER = (34, 41, 54)
+D_CARD_BG = (22, 27, 36)
+D_CARD_LABEL = (130, 150, 170)
+D_MUTED = (90, 100, 115)
+D_TEXT = (200, 210, 220)
+D_BAR = (60, 180, 255)
+D_BAR_TRACK = (26, 31, 41)
+D_GREEN = (60, 200, 140)
+D_ORANGE = (255, 170, 0)
+D_RED = (255, 90, 90)
+
+# now-playing header
+NOW_PLAYING_INTERVAL = 1.0  # seconds between playerctl polls
+SCROLL_SPEED = 40.0         # px/s
+SCROLL_PAUSE = 2.0          # seconds the text rests at the start of each pass
+SCROLL_GAP = 48             # px between the end of the text and its repeat
+SCROLL_FRAME = 1 / 15       # seconds per frame while scrolling
+
+
+def apply_config(cfg):
+    """Apply device/display/monitor/design sections of a config dict.
+
+    Missing keys keep their current values, so partial configs merge.
+    Returns the same dict for convenience.
+    """
+    dev = cfg.get("device", {})
+    globals()["VID"] = _as_int(dev.get("vid"), VID)
+    globals()["PID"] = _as_int(dev.get("pid"), PID)
+    globals()["IFACE"] = _as_int(dev.get("iface"), IFACE)
+    globals()["EP_OUT"] = _as_int(dev.get("ep_out"), EP_OUT)
+    globals()["EP_IN"] = _as_int(dev.get("ep_in"), EP_IN)
+    globals()["CHUNK"] = _as_int(dev.get("chunk"), CHUNK)
+    if "width" in dev or "height" in dev:
+        globals()["SIZE"] = (int(dev.get("width", SIZE[0])),
+                             int(dev.get("height", SIZE[1])))
+
+    disp = cfg.get("display", {})
+    globals()["JPEG_QUALITY"] = _as_int(disp.get("jpeg_quality"), JPEG_QUALITY)
+    globals()["ROTATION"] = _as_int(disp.get("rotation"), ROTATION)
+
+    mon = cfg.get("monitor", {})
+    globals()["CPU_TEMP_DEVICE"] = mon.get("cpu_device", CPU_TEMP_DEVICE)
+    globals()["CPU_TEMP_LABEL"] = mon.get("cpu_label", CPU_TEMP_LABEL)
+    globals()["GPU_TEMP_DEVICE"] = mon.get("gpu_device", GPU_TEMP_DEVICE)
+    globals()["GPU_TEMP_LABEL"] = mon.get("gpu_label", GPU_TEMP_LABEL)
+    globals()["VRAM_TOTAL_PATH"] = mon.get("vram_total_path", VRAM_TOTAL_PATH)
+    globals()["VRAM_USED_PATH"] = mon.get("vram_used_path", VRAM_USED_PATH)
+    globals()["METRIC_INTERVAL"] = float(mon.get("metric_interval", METRIC_INTERVAL))
+    globals()["TEMP_GREEN"] = float(mon.get("temp_green", TEMP_GREEN))
+    globals()["TEMP_ORANGE"] = float(mon.get("temp_orange", TEMP_ORANGE))
+    globals()["_FONT"] = mon.get("font", _FONT)
+    globals()["_FONT_BOLD"] = mon.get("font_bold", _FONT_BOLD)
+
+    des = cfg.get("design", {})
+    globals()["D_TITLE"] = str(des.get("title", D_TITLE))
+    globals()["D_NOW_PLAYING"] = bool(des.get("now_playing", D_NOW_PLAYING))
+    globals()["D_CLOCK_24H"] = bool(des.get("clock_24h", D_CLOCK_24H))
+    for cfg_key, glob_name in _DESIGN_KEYS.items():
+        if cfg_key in des:
+            current = globals()[glob_name]
+            val = des[cfg_key]
+            globals()[glob_name] = val if glob_name == "D_TITLE" and isinstance(val, str) else (
+                bool(val) if glob_name == "D_CLOCK_24H" else _hex_rgb(val, current))
+
+    return cfg
+
+
+_DESIGN_KEYS = {
+    "bg": "D_BG",
+    "accent": "D_ACCENT",
+    "clock_color": "D_CLOCK",
+    "seconds_color": "D_SECONDS",
+    "date_color": "D_DATE",
+    "divider": "D_DIVIDER",
+    "card_bg": "D_CARD_BG",
+    "card_label": "D_CARD_LABEL",
+    "muted": "D_MUTED",
+    "text": "D_TEXT",
+    "bar": "D_BAR",
+    "bar_track": "D_BAR_TRACK",
+    "green_color": "D_GREEN",
+    "orange_color": "D_ORANGE",
+    "red_color": "D_RED",
+}
+
+
+def load_config(path):
+    """Load a JSON config file and apply it.
+
+    Returns the parsed dict so callers can read run-mode defaults
+    (mode/file/once/daemon/refresh).
+    """
+    with open(path) as f:
+        cfg = json.load(f)
+    return apply_config(cfg)
+
+
+def _as_int(v, default):
+    if v is None:
+        return default
+    if isinstance(v, str):
+        return int(v, 0)
+    return int(v)
+
+
+def _hex_rgb(v, default):
+    """Parse '#rrggbb' (or 'rrggbb') into an RGB tuple; bad input -> default."""
+    if isinstance(v, (tuple, list)) and len(v) == 3:
+        return tuple(int(c) for c in v)
+    s = str(v).strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+        except ValueError:
+            pass
+    return default
+
+
+# --------------------------------------------------------------------------
+# HID / USB transport (identical, verified protocol)
+# --------------------------------------------------------------------------
+
+def encode_jpeg(img, quality=None):
+    if quality is None:
+        quality = JPEG_QUALITY
+    img = img.convert("RGB").resize(SIZE, Image.LANCZOS).rotate(ROTATION)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def chunk_jpeg(jpeg):
+    n = (len(jpeg) + CHUNK - 1) // CHUNK
+    packets = []
+    for i in range(n):
+        seg = jpeg[i * CHUNK:(i + 1) * CHUNK]
+        seg = seg.ljust(CHUNK, b"\x00")
+        header = bytes([0x08, n if i == 0 else i, 0x00, 0x80 if i == 0 else 0x00])
+        packets.append(header + seg)
+    return packets
+
+
+class LcdRunner:
+    def __init__(self, dev):
+        self.dev = dev
+        self._poll_thread = None
+        self._stop = threading.Event()
+        self.poll_count = 0
+        self.poll_errors = 0
+
+    def claim(self):
+        try:
+            if self.dev.is_kernel_driver_active(IFACE):
+                self.dev.detach_kernel_driver(IFACE)
+        except (usb.core.USBError, NotImplementedError):
+            pass
+        try:
+            self.dev.set_configuration()
+        except usb.core.USBError:
+            pass
+        usb.util.claim_interface(self.dev, IFACE)
+
+    def start_poller(self):
+        self._stop.clear()
+        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
+        self._poll_thread.start()
+
+    def _poll_loop(self):
+        while not self._stop.is_set():
+            try:
+                self.dev.read(EP_IN, 16, timeout=1000)
+                self.poll_count += 1
+            except usb.core.USBError as e:
+                if e.errno not in (None, 110) and "Timeout" not in str(e):
+                    self.poll_errors += 1
+
+    def stop_poller(self):
+        self._stop.set()
+        if self._poll_thread:
+            self._poll_thread.join(timeout=2)
+
+    def upload_frame(self, jpeg):
+        for pkt in chunk_jpeg(jpeg):
+            self.dev.write(EP_OUT, pkt, timeout=2000)
+
+    def close(self):
+        self.stop_poller()
+        try:
+            usb.util.release_interface(self.dev, IFACE)
+        except Exception:
+            pass
+        usb.util.dispose_resources(self.dev)
+
+
+# --------------------------------------------------------------------------
+# Frame sources
+# --------------------------------------------------------------------------
+
+def test_frame():
+    img = Image.new("RGB", SIZE, (0, 10, 30))
+    px = img.load()
+    for y in range(SIZE[1]):
+        for x in range(SIZE[0]):
+            px[x, y] = (
+                int(255 * min(1.0, (x + y) / (SIZE[0] + SIZE[1]) * 2)),
+                int(255 * x / SIZE[0]),
+                int(255 * y / SIZE[1]),
+            )
+    return img
+
+
+def stream_static(img, once):
+    jpeg = encode_jpeg(img)
+    yield jpeg
+    while not once:
+        # Panel keeps the last frame; just idle instead of busy-looping.
+        time.sleep(1.0)
+        yield None
+
+
+def stream_gif(path, once):
+    gif = Image.open(path)
+    frames = []
+    durations = []
+    try:
+        while True:
+            frame = gif.convert("RGB").resize(SIZE, Image.LANCZOS)
+            buf = io.BytesIO()
+            frame.rotate(ROTATION).save(buf, "JPEG", quality=JPEG_QUALITY)
+            frames.append(buf.getvalue())
+            ms = gif.info.get("duration") or 0
+            durations.append(max(ms / 1000.0, 0.02))
+            gif.seek(gif.tell() + 1)
+    except EOFError:
+        pass
+    print(f"gif: {len(frames)} frames, loop={gif.info.get('loop')}")
+    i = 0
+    while True:
+        for j in range(len(frames)):
+            yield frames[j]
+            time.sleep(durations[j])
+            if once:
+                return
+
+
+def stream_video(path, once):
+    cmd = [
+        "ffmpeg", "-v", "error", "-kill 1329; tuf_lcd --monitor --now-playing -dre", "-i", path,
+        "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-vf", f"scale={SIZE[0]}:{SIZE[1]}",
+        "-r", "30", "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=SIZE[0] * SIZE[1] * 3)
+    frame_bytes = SIZE[0] * SIZE[1] * 3
+    try:
+        while True:
+            data = proc.stdout.read(frame_bytes)
+            if len(data) < frame_bytes:
+                proberet = proc.poll()
+                buf = bytearray()
+                if proberet is None and not once:
+                    # loop the clip by restarting ffmpeg
+                    proc.terminate()
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=frame_bytes)
+                    continue
+                break
+            img = Image.frombuffer("RGB", SIZE, data, "raw", "RGB")
+            jpeg = encode_jpeg(img)
+            yield jpeg
+            if once:
+                break
+    finally:
+        proc.terminate()
+
+
+# --------------------------------------------------------------------------
+# System monitoring
+# --------------------------------------------------------------------------
+
+def _hwmon_input(device, label):
+    root = "/sys/class/hwmon"
+    try:
+        for d in os.listdir(root):
+            path = os.path.join(root, d, "name")
+            if not os.path.isfile(path):
+                continue
+            if open(path).read().strip() != device:
+                continue
+            base = os.path.join(root, d)
+            for e in os.listdir(base):
+                if e.startswith("temp") and e.endswith("_input"):
+                    idx = e[len("temp"):-len("_input")]
+                    lab = os.path.join(base, f"temp{idx}_label")
+                    if os.path.isfile(lab) and open(lab).read().strip() == label:
+                        val = int(open(os.path.join(base, e)).read().strip()) / 1000.0
+                        return val
+    except OSError:
+        pass
+    return None
+
+
+def _vram_input(device="card0"):
+    """Read VRAM usage from AMD GPU mem_info."""
+    root = "/sys/class/drm"
+    try:
+        for d in os.listdir(root):
+            if d.startswith("card") and device == "any":
+                card_path = os.path.join(root, d)
+            elif d == device:
+                card_path = os.path.join(root, d)
+            else:
+                continue
+            
+            mem_info_path = os.path.join(card_path, "mem_info")
+            if not os.path.isfile(mem_info_path):
+                continue
+            
+            try:
+                with open(mem_info_path) as f:
+                    lines = f.readlines()
+                
+                # mem_info format: total=VRAM+GDDR, used=used VRAM, ...
+                for line in lines:
+                    line = line.strip()
+                    if line.startswith("used="):
+                        parts = line.split("=")
+                        if len(parts) == 2:
+                            return int(parts[1].strip()) / (1024 ** 3)  # convert bytes to GiB
+            except (OSError, ValueError):
+                continue
+        
+        return None
+    except OSError:
+        pass
+    return None
+
+
+def _nvidia_gpu_temp(label="gpu_temp"):
+    """Read GPU temperature from NVIDIA driver using nvidia-smi (°C).
+
+    Uses plain CSV (noheader) output because some nvidia-smi builds reject
+    --format=json with "Format modifier is not recognized."
+    """
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode != 0:
+            # older builds may not accept the noheader modifier
+            result = subprocess.run(
+                ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv"],
+                capture_output=True, text=True, timeout=5
+            )
+        if result.returncode != 0:
+            return None
+        for line in reversed(result.stdout.splitlines()):
+            line = line.strip()
+            if not line or "temperature" in line:
+                continue
+            m = re.search(r"-?\d+(?:\.\d+)?", line)
+            if m:
+                return float(m.group(0))
+        return None
+    except (subprocess.SubprocessError, OSError, TimeoutError):
+        return None
+
+
+def _nvidia_vram_usage():
+    """Read VRAM usage from NVIDIA driver using nvidia-smi.
+
+    Returns (used_gib, total_gib) or None, matching the GiB units used by
+    the dashboard. Plain CSV output is used for the same reason as
+    _nvidia_gpu_temp(): this nvidia-smi build has no JSON formatter.
+    """
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total,memory.used",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode != 0:
+            result = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.total,memory.used",
+                 "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=5
+            )
+        if result.returncode != 0:
+            return None
+        for line in reversed(result.stdout.splitlines()):
+            line = line.strip()
+            if not line or "memory" in line.lower():
+                continue
+            nums = re.findall(r"\d+(?:\.\d+)?", line)
+            if len(nums) >= 2:
+                total_mib = float(nums[0])
+                used_mib = float(nums[1])
+                if total_mib > 0:
+                    return (used_mib / 1024.0, total_mib / 1024.0)
+        return None
+    except (subprocess.SubprocessError, OSError, TimeoutError):
+        return None
+
+
+def _font(size, bold=False):
+    try:
+        path = _FONT_BOLD if bold else _FONT
+        return ImageFont.truetype(path, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def _query_now_playing():
+    """Return "artist - song" of the playing MPRIS player, or None."""
+    try:
+        result = subprocess.run(
+            ["playerctl", "--all-players", "metadata", "--format",
+             "{{status}}\x1f{{title}}\x1f{{artist}}"],
+            capture_output=True, text=True, errors="replace", timeout=2
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    for line in result.stdout.splitlines():
+        parts = [p.strip() for p in line.split("\x1f")]
+        if len(parts) == 3 and parts[0] == "Playing" and parts[2]:
+            return " - ".join(p for p in parts[1:] if p)
+    return None
+
+
+class NowPlaying:
+    """Polls the media player in a thread so rendering never waits on it."""
+
+    def __init__(self):
+        self._text = None
+        self._thread = None
+
+    def text(self):
+        if self._thread is None:
+            self._text = _query_now_playing()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+        return self._text
+
+    def _loop(self):
+        while True:
+            time.sleep(NOW_PLAYING_INTERVAL)
+            if D_NOW_PLAYING:
+                self._text = _query_now_playing()
+
+
+class Header:
+    """Draws the header line, scrolling it when it is wider than the panel."""
+
+    def __init__(self):
+        self.scrolling = False
+        self._text = None
+        self._since = 0.0
+
+    def draw(self, img, margin, y):
+        text = (_now_playing.text() if D_NOW_PLAYING else None) or D_TITLE
+        now = time.monotonic()
+        if text != self._text:
+            self._text = text
+            self._since = now
+
+        font = _font(17, bold=True)
+        if any(ord(c) >= 0x2E80 for c in text):
+            try:
+                font = ImageFont.truetype(_FONT_CJK, 17)
+            except OSError:
+                pass
+
+        d = ImageDraw.Draw(img)
+        avail = img.width - 2 * margin
+        width = d.textlength(text, font=font)
+        # a long static title keeps its old behaviour of running off the edge
+        self.scrolling = D_NOW_PLAYING and width > avail
+        if not self.scrolling:
+            d.text((margin, y), text, font=font, fill=D_ACCENT)
+            return
+
+        period = int(width) + SCROLL_GAP
+        t = (now - self._since) % (SCROLL_PAUSE + period / SCROLL_SPEED)
+        offset = int(max(0.0, t - SCROLL_PAUSE) * SCROLL_SPEED)
+        # draw on a strip so the text is clipped at both margins
+        strip = Image.new("RGB", (avail, 30), D_BG)
+        sd = ImageDraw.Draw(strip)
+        for x in (-offset, period - offset):
+            if x < avail:
+                sd.text((x, 0), text, font=font, fill=D_ACCENT)
+        img.paste(strip, (margin, y))
+
+
+_now_playing = NowPlaying()
+_header = Header()
+
+
+def _temp_color(c):
+    if c is None:
+        return D_CARD_LABEL
+    if c <= TEMP_GREEN:
+        return D_GREEN
+    if c <= TEMP_ORANGE:
+        return D_ORANGE
+    return D_RED
+
+
+def _bar(d, x, y, w, h, frac, color):
+    d.rounded_rectangle((x, y, x + w, y + h), radius=h // 2, fill=D_BAR_TRACK)
+    frac = min(max(frac, 0.0), 1.0)
+    if frac > 0:
+        d.rounded_rectangle(
+            (x, y, x + w * frac, y + h), radius=h // 2, fill=color
+        )
+
+
+def monitor_frame(state, gpu_temp=None, vram=None):
+    img = Image.new("RGB", SIZE, D_BG)
+    d = ImageDraw.Draw(img)
+    W = SIZE[0]
+    margin = 14
+
+    f_clock = _font(52, bold=True)
+    f_sec = _font(30, bold=True)
+    f_date = _font(17)
+    f_cardlab = _font(13)
+    f_cardval = _font(30, bold=True)
+    f_bar = _font(15, bold=True)
+
+    # header
+    _header.draw(img, margin, 8)
+
+    # clock
+    t = time.localtime()
+    hhmm = time.strftime("%H:%M" if D_CLOCK_24H else "%I:%M", t)
+    ss = time.strftime("%S", t)
+    w = d.textlength(hhmm, font=f_clock) + d.textlength(" ", font=f_clock) + d.textlength(ss, font=f_sec)
+    x0 = (W - w) // 2
+    d.text((x0, 40), hhmm, font=f_clock, fill=D_CLOCK)
+    x1 = x0 + d.textlength(hhmm, font=f_clock) + d.textlength(" ", font=f_clock)
+    d.text((x1, 58), ss, font=f_sec, fill=D_SECONDS)
+
+    # date
+    date_txt = time.strftime("%a %d %b %Y", t)
+    wdate = d.textlength(date_txt, font=f_date)
+    d.text(((W - wdate) // 2, 112), date_txt, font=f_date, fill=D_DATE)
+
+    # divider
+    d.line((margin, 142, W - margin, 142), fill=D_DIVIDER)
+
+    # stat cards: CPU / LOAD / GPU temperature
+    metrics = [
+        ("CPU", state["cpu"] is not None, f'{state["cpu"]:.0f}' if state["cpu"] is not None else "—", "C", _temp_color(state["cpu"])),
+        ("LOAD", state["load"] is not None, f'{state["load"]:.0f}' if state["load"] is not None else "—", "%", _temp_color(state["load"])),
+        ("GPU", gpu_temp is not None, f'{gpu_temp:.0f}' if gpu_temp is not None else "—", "C", _temp_color(gpu_temp)),
+    ]
+    gap = 8
+    cw = (W - 2 * margin - (len(metrics) - 1) * gap) // len(metrics)
+    ch = 74
+    cy = 152
+    for i, (label, ok, value, unit, color) in enumerate(metrics):
+        x = margin + i * (cw + gap)
+        d.rounded_rectangle((x, cy, x + cw, cy + ch), radius=10, fill=D_CARD_BG)
+        d.text((x + 9, cy + 5), label, font=f_cardlab, fill=D_CARD_LABEL)
+        vtxt = f"{value}{unit}" if ok else "—"
+        d.text((x + 9, cy + 24), vtxt, font=f_cardval, fill=color if ok else D_MUTED)
+
+    # usage bars below the cards, one row each: label on the left, bar on the right
+    bh = 10
+    label_w = 138
+    bar_x = margin + label_w
+    bar_w = W - 2 * margin - label_w
+    row_y = 240
+    row_h = 28
+
+    rows = []
+    ram = state["ram"]
+    if ram is not None:
+        rows.append((f"RAM  {ram[0]:.1f}/{ram[1]:.1f} GB", ram[2], D_BAR))
+    if vram is not None:
+        v_used, v_total = vram
+        frac = min(v_used / v_total, 1.0) if v_total > 0 else 0.0
+        rows.append((f"VRAM {v_used:.1f}/{v_total:.1f} GB", frac, D_BAR))
+
+    for i, (label, frac, color) in enumerate(rows):
+        y = row_y + i * row_h
+        d.text((margin, y), label, font=f_bar, fill=D_TEXT)
+        _bar(d, bar_x, y + 4, bar_w, bh, frac, color)
+
+    return img
+
+
+def stream_monitor(once, refresh_interval):
+    import psutil
+    last = {"cpu": None, "load": 0.0, "ram": None}
+    gpu_temp = None
+    vram = None
+    last_t = 0.0
+    while True:
+        now = time.monotonic()
+        if now - last_t >= METRIC_INTERVAL:
+            last_t = now
+            last["cpu"] = _hwmon_input(CPU_TEMP_DEVICE, CPU_TEMP_LABEL)
+            gpu_temp = _nvidia_gpu_temp(GPU_TEMP_LABEL)
+            try:
+                ncores = psutil.cpu_count()
+                last["load"] = min(os.getloadavg()[0] / ncores * 100, 100.0)
+                vm = psutil.virtual_memory()
+                last["ram"] = (vm.used / 2**30, vm.total / 2**30, vm.percent / 100)
+            except (OSError, AttributeError):
+                pass
+            vram = _nvidia_vram_usage()
+        img = monitor_frame(last, gpu_temp, vram)
+        yield encode_jpeg(img)
+        if once:
+            return
+        if _header.scrolling:
+            spent = time.monotonic() - now
+            time.sleep(max(0.0, min(refresh_interval, SCROLL_FRAME) - spent))
+        else:
+            time.sleep(refresh_interval)
+
+
+def daemonize():
+    """Detach from the terminal via double-fork + setsid (classic daemon)."""
+    if os.fork() > 0:
+        os._exit(0)
+    os.setsid()
+    if os.fork() > 0:
+        os._exit(0)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+
+
+def main():
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", help="JSON config file (see config_gui.py)")
+    pre_args, _ = pre.parse_known_args()
+    cfg = load_config(pre_args.config) if pre_args.config else {}
+    mode = cfg.get("mode")
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", help="JSON config file (see config_gui.py)")
+    ap.add_argument("image", nargs="?",
+                    default=cfg.get("file") or None)
+    ap.add_argument("--gif", action="store_true", default=mode == "gif",
+                    help="treat input as animated GIF")
+    ap.add_argument("--video", action="store_true", default=mode == "video",
+                    help="treat input as video clip (ffmpeg)")
+    ap.add_argument("--monitor", action="store_true", default=mode == "monitor",
+                    help="clock + system monitoring dashboard")
+    ap.add_argument("--now-playing", action="store_true",
+                    help="show the playing song in the monitor header "
+                         "(needs playerctl)")
+    ap.add_argument("--test", action="store_true", default=mode == "test",
+                    help="generated test pattern")
+    ap.add_argument("--once", action="store_true", default=bool(cfg.get("once")),
+                    help="display a single frame")
+    ap.add_argument("--refresh", type=float,
+                    default=float(cfg.get("refresh", 1.0)),
+                    help="monitor refresh (s)")
+    ap.add_argument("-d", "--daemon", action="store_true",
+                    default=bool(cfg.get("daemon")),
+                    help="run in the background, detached from the terminal")
+    args = ap.parse_args()
+    if args.now_playing:
+        globals()["D_NOW_PLAYING"] = True
+
+    if args.daemon:
+        daemonize()
+
+    if args.monitor:
+        source = stream_monitor(args.once, args.refresh)
+        kind = "monitor"
+    elif args.gif and args.image:
+        source = stream_gif(args.image, args.once)
+        kind = "gif"
+    elif args.video and args.image:
+        source = stream_video(args.image, args.once)
+        kind = "video"
+    else:
+        img = test_frame() if (args.test or args.image is None) else Image.open(args.image)
+        source = stream_static(img, args.once)
+        kind = "static"
+
+    dev = usb.core.find(idVendor=VID, idProduct=PID)
+    if dev is None:
+        sys.exit("device not found - is it claimed by a VM or detached?")
+
+    runner = LcdRunner(dev)
+    runner.claim()
+    print(f"source={kind}, press Ctrl-C to stop")
+
+    try:
+        runner.start_poller()
+        n = 0
+        for jpeg in source:
+            if jpeg is None:
+                n += 1
+                if args.once:
+                    break
+                continue
+            runner.upload_frame(jpeg)
+            n += 1
+    except KeyboardInterrupt:
+        print("interrupted")
+    finally:
+        runner.close()
+    print(f"frames={n} polls={runner.poll_count} poll_errors={runner.poll_errors}")
+
+
+if __name__ == "__main__":
+    main()
