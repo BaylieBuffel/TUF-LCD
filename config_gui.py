@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 import tuf_lcd
+from layout_editor import LayoutEditor
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "tuf_config.json")
@@ -135,6 +136,9 @@ DESIGN_PRESETS = {
         "orange_color": "#ffc36b", "red_color": "#ff6b6b",
     },
 }
+
+# sample state, GPU temperature and VRAM for the previews
+PREVIEW_READINGS = ({"cpu": 57.0, "load": 31.0, "ram": (9.4, 32.0, 0.29)}, 46.0, (6.2, 12.0))
 
 STYLESHEET = r"""
 * { font-family: "Inter", "Noto Sans", "Segoe UI", "DejaVu Sans", sans-serif; }
@@ -253,6 +257,7 @@ def default_config():
         },
         "design": {
             "title": tuf_lcd.D_TITLE,
+            "layout": tuf_lcd.D_LAYOUT,
             "now_playing": tuf_lcd.D_NOW_PLAYING,
             "clock_24h": tuf_lcd.D_CLOCK_24H,
             **{k: _rgb_hex(getattr(tuf_lcd, _DESIGN_GLOB[k]))
@@ -386,6 +391,7 @@ class MainWindow(QMainWindow):
         self._suppress = False
         self._gpu_temp = None
         self._gpu_thread = None
+        self.active_layout = tuf_lcd.D_LAYOUT
 
         central = QWidget()
         central.setObjectName("page")
@@ -442,6 +448,7 @@ class MainWindow(QMainWindow):
         self.pages = [
             ("Overview", "◎", self._overview_page()),
             ("Design", "❖", self._design_page()),
+            ("Layouts", "▦", self._layouts_page()),
             ("Display", "◫", self._display_page()),
             ("Monitor", "⌁", self._monitor_page()),
             ("Device", "⊕", self._device_page()),
@@ -500,7 +507,8 @@ class MainWindow(QMainWindow):
         line.setFixedHeight(1)
         lay.addWidget(line)
 
-        lay.addWidget(self._build_console())
+        self.console_frame = self._build_console()
+        lay.addWidget(self.console_frame)
 
         foot = QHBoxLayout()
         self.chip = QPushButton("●  IDLE")
@@ -766,6 +774,77 @@ class MainWindow(QMainWindow):
         self.clock_24h.toggled.connect(self._changed)
         return self._scroll_page(page, fill=False)
 
+    def _layouts_page(self):
+        self.layouts = LayoutEditor(DESIGN_ORDER, self._render_layout, self._layout_color)
+        self.layouts.use.connect(lambda name: self._set_layout(name, monitor=True))
+        self.layouts.renamed.connect(
+            lambda old, new: self.active_layout == old and self._set_layout(new))
+        self.layouts.deleted.connect(
+            lambda name: self.active_layout == name and self._set_layout("dashboard"))
+        return self.layouts
+
+    def _layout_color(self, key):
+        if key in self.color_btns:
+            return self._swatch(key)
+        return self._swatch("green_color")      # by temperature
+
+    def _render_layout(self, name, layout, playing):
+        try:
+            cfg = self.collect_config()
+        except ValueError:
+            return None
+        if layout is None:
+            cfg["design"]["layout"] = name
+        tuf_lcd.apply_config(cfg)
+        if layout is None and name != "music":
+            return tuf_lcd.monitor_frame(*PREVIEW_READINGS)
+        song = art = None
+        if playing:
+            tuf_lcd._now_playing.wanted = True
+            song = tuf_lcd._now_playing.song()
+            art = tuf_lcd._now_playing.art()
+            song = song or ("Song title", "Artist", "")
+        if layout is not None:
+            return tuf_lcd.custom_frame(layout, *PREVIEW_READINGS, song, art)
+        if song:
+            return tuf_lcd.music_frame(song, art)
+        return tuf_lcd.clock_frame(*PREVIEW_READINGS[:2])
+
+    def _set_layout(self, name, monitor=False):
+        """Switch the LCD to a layout, leaving other unsaved settings alone."""
+        self.layouts.flush()
+        previous, self.active_layout = self.active_layout, name
+        if monitor:
+            self.mode.setCurrentIndex(self.mode.findData("monitor"))
+        if os.path.isfile(self.config_path):
+            try:
+                with open(self.config_path) as f:
+                    cfg = json.load(f)
+                cfg.setdefault("design", {})["layout"] = name
+                if monitor:
+                    cfg["mode"] = "monitor"
+                self._write_config(self.config_path, cfg)
+            except (OSError, ValueError, AttributeError, TypeError) as e:
+                self.active_layout = previous
+                QMessageBox.warning(self, "Couldn't switch layout", f"{self.config_path}\n{e}")
+                return
+        elif not self.save():
+            self.active_layout = previous
+            return
+        self.layouts.set_active(name)
+        self.append_log(f"layout: {name}")
+        self._changed()
+
+    @staticmethod
+    def _write_config(path, cfg):
+        with open(path, "w") as f:
+            json.dump(cfg, f, indent=2)
+            f.write("\n")
+
+    def closeEvent(self, event):
+        self.layouts.flush()
+        super().closeEvent(event)
+
     def _display_page(self):
         page = QWidget()
         outer = QHBoxLayout(page)
@@ -926,11 +1005,16 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(index)
         titles = [("Overview", "Run profile & live telemetry of the cooler host"),
                   ("Design", "Dashboard look — colours, title, clock, live preview"),
+                  ("Layouts", "Pick what the monitor screen shows, or build your own"),
                   ("Display", "JPEG encoding & orientation"),
                   ("Monitor", "Sensor sources, thresholds and fonts"),
                   ("Device", "USB interface & transfer parameters")]
         self.page_title.setText(titles[index][0])
         self.page_sub.setText(titles[index][1])
+        editing = self.stack.currentWidget() is self.layouts
+        self.console_frame.setVisible(not editing)      # the editor needs the room
+        if editing:
+            self.layouts.refresh()
 
     def _browse_file(self):
         mode = self.mode.currentData()
@@ -1020,6 +1104,7 @@ class MainWindow(QMainWindow):
             },
             "design": {
                 "title": self.title.text().strip() or "TUF LC III 360",
+                "layout": self.active_layout,
                 "now_playing": self.now_playing.isChecked(),
                 "clock_24h": self.clock_24h.isChecked(),
                 **{key: self._swatch(key) for _, key in DESIGN_ORDER},
@@ -1064,6 +1149,7 @@ class MainWindow(QMainWindow):
             self.font_bold.setText(mon["font_bold"])
 
             des = cfg["design"]
+            self.active_layout = str(des["layout"])
             self.title.setText(des["title"])
             self.now_playing.setChecked(bool(des["now_playing"]))
             self.clock_24h.setChecked(bool(des["clock_24h"]))
@@ -1073,6 +1159,9 @@ class MainWindow(QMainWindow):
         finally:
             self._suppress = False
         self._mode_changed()
+        self.layouts.set_active(self.active_layout)
+        known = (*tuf_lcd.BUILTIN_LAYOUTS, *tuf_lcd.list_layouts())
+        self.layouts.select(self.active_layout if self.active_layout in known else "dashboard")
         if notify:
             self._changed()
 
@@ -1102,19 +1191,19 @@ class MainWindow(QMainWindow):
         except ValueError as e:
             QMessageBox.warning(self, "Invalid values", str(e))
             return False
-        # keep settings this window doesn't show (layout, brightness, fit)
+        # keep settings this window doesn't show (brightness, fit), and the
+        # layout, which "Use on LCD" or another program has already written
         try:
             with open(path) as f:
                 old = json.load(f)
             for key, value in old.items():
                 if isinstance(value, dict) and isinstance(cfg.get(key), dict):
                     cfg[key] = {**value, **cfg[key]}
-        except (OSError, ValueError, AttributeError):
+            cfg["design"]["layout"] = old["design"]["layout"]
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
             pass
         try:
-            with open(path, "w") as f:
-                json.dump(cfg, f, indent=2)
-                f.write("\n")
+            self._write_config(path, cfg)
         except OSError as e:
             QMessageBox.critical(self, "Save failed", f"{path}\n{e}")
             return False
@@ -1136,6 +1225,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Already running",
                                     "Stop the current process first.")
             return
+        self.layouts.flush()
         if not self.save():
             return
         try:
@@ -1213,9 +1303,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             return
         tuf_lcd.apply_config(cfg)
-        state = {"cpu": 57.0, "gpu": 46.0, "load": 31.0,
-                 "ram": (9.4, 32.0, 0.29)}
-        img = tuf_lcd.monitor_frame(state, 46.0, (6.2, 12.0))
+        img = tuf_lcd.monitor_frame(*PREVIEW_READINGS)
         data = img.tobytes("raw", "RGB")
         qimg = QImage(data, img.width, img.height, 3 * img.width,
                       QImage.Format_RGB888).copy()
@@ -1246,6 +1334,8 @@ class MainWindow(QMainWindow):
         elif sender == self._timers[1]:
             if self.stack.currentIndex() == 1:  # Design page visible
                 self._refresh_preview()
+            elif self.stack.currentWidget() is self.layouts:
+                self.layouts.refresh()
         else:
             self._probe_device()
 
