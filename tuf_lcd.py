@@ -31,7 +31,8 @@ Usage:
     python3 tuf_lcd.py --test --once
     python3 tuf_lcd.py --monitor -d        run in background (detached)
     python3 tuf_lcd.py --config conf.json  load settings from a JSON config
-                                           (see config_gui.py to edit it)
+                                           (see config_gui.py to edit it);
+                                           changes to the file apply live
 """
 
 import argparse
@@ -39,14 +40,17 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 import usb.core
 import usb.util
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
 VID = 0x0B05
 PID = 0x1C7B
@@ -58,6 +62,8 @@ SIZE = (320, 320)
 
 JPEG_QUALITY = 90
 ROTATION = 180
+BRIGHTNESS = 100            # %, dims the picture (the backlight itself is fixed)
+FIT = "cover"               # media: cover (crop), contain (bars) or stretch
 
 _FONT = "/usr/share/fonts/noto/NotoSans-Regular.ttf"
 _FONT_BOLD = "/usr/share/fonts/noto/NotoSans-Bold.ttf"
@@ -78,6 +84,7 @@ TEMP_ORANGE = 80.0          # °C threshold for orange text
 
 # monitor dashboard design (colors as RGB tuples, hex in config files)
 D_TITLE = "TUF LC III 360"
+D_LAYOUT = "dashboard"      # dashboard, gauges, clock or music
 D_NOW_PLAYING = True      # header shows "artist - song" while music plays
 D_CLOCK_24H = False
 D_BG = (13, 16, 22)
@@ -125,6 +132,9 @@ def apply_config(cfg):
     globals()["JPEG_QUALITY"] = _as_int(disp.get("jpeg_quality"), JPEG_QUALITY)
     globals()["ROTATION"] = _as_int(disp.get("rotation"), ROTATION)
 
+    globals()["BRIGHTNESS"] = max(0, min(100, _as_int(disp.get("brightness"), BRIGHTNESS)))
+    globals()["FIT"] = disp.get("fit", FIT)
+
     mon = cfg.get("monitor", {})
     globals()["CPU_TEMP_DEVICE"] = mon.get("cpu_device", CPU_TEMP_DEVICE)
     globals()["CPU_TEMP_LABEL"] = mon.get("cpu_label", CPU_TEMP_LABEL)
@@ -140,6 +150,7 @@ def apply_config(cfg):
 
     des = cfg.get("design", {})
     globals()["D_TITLE"] = str(des.get("title", D_TITLE))
+    globals()["D_LAYOUT"] = str(des.get("layout", D_LAYOUT))
     globals()["D_NOW_PLAYING"] = bool(des.get("now_playing", D_NOW_PLAYING))
     globals()["D_CLOCK_24H"] = bool(des.get("clock_24h", D_CLOCK_24H))
     for cfg_key, glob_name in _DESIGN_KEYS.items():
@@ -210,7 +221,12 @@ def _hex_rgb(v, default):
 def encode_jpeg(img, quality=None):
     if quality is None:
         quality = JPEG_QUALITY
-    img = img.convert("RGB").resize(SIZE, Image.LANCZOS).rotate(ROTATION)
+    img = img.convert("RGB")
+    if img.size != SIZE:
+        img = img.resize(SIZE, Image.LANCZOS)
+    if BRIGHTNESS < 100:
+        img = ImageEnhance.Brightness(img).enhance(BRIGHTNESS / 100)
+    img = img.rotate(ROTATION)
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=quality)
     return buf.getvalue()
@@ -283,6 +299,23 @@ class LcdRunner:
 # Frame sources
 # --------------------------------------------------------------------------
 
+def fit_media(img):
+    """Scale a picture to the panel the way FIT says."""
+    img = img.convert("RGB")
+    if FIT == "stretch":
+        return img.resize(SIZE, Image.LANCZOS)
+    if FIT == "contain":
+        return ImageOps.pad(img, SIZE, Image.LANCZOS, color=D_BG)
+    return ImageOps.fit(img, SIZE, Image.LANCZOS)
+
+
+def message_frame(text):
+    img = Image.new("RGB", SIZE, D_BG)
+    ImageDraw.Draw(img).text((SIZE[0] / 2, SIZE[1] / 2), text, font=_font(20, bold=True),
+                             fill=D_DATE, anchor="mm")
+    return img
+
+
 def test_frame():
     img = Image.new("RGB", SIZE, (0, 10, 30))
     px = img.load()
@@ -301,7 +334,7 @@ def stream_static(img, once):
     yield jpeg
     while not once:
         # Panel keeps the last frame; just idle instead of busy-looping.
-        time.sleep(1.0)
+        time.sleep(0.5)
         yield None
 
 
@@ -311,10 +344,7 @@ def stream_gif(path, once):
     durations = []
     try:
         while True:
-            frame = gif.convert("RGB").resize(SIZE, Image.LANCZOS)
-            buf = io.BytesIO()
-            frame.rotate(ROTATION).save(buf, "JPEG", quality=JPEG_QUALITY)
-            frames.append(buf.getvalue())
+            frames.append(encode_jpeg(fit_media(gif)))
             ms = gif.info.get("duration") or 0
             durations.append(max(ms / 1000.0, 0.02))
             gif.seek(gif.tell() + 1)
@@ -330,34 +360,35 @@ def stream_gif(path, once):
                 return
 
 
+def video_filter():
+    w, h = SIZE
+    if FIT == "stretch":
+        return f"scale={w}:{h}"
+    if FIT == "contain":
+        return (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:-1:-1:color=0x%02x%02x%02x" % D_BG)
+    return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+
+
 def stream_video(path, once):
-    cmd = [
-        "ffmpeg", "-v", "error", "-kill 1329; tuf_lcd --monitor --now-playing -dre", "-i", path,
-        "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-vf", f"scale={SIZE[0]}:{SIZE[1]}",
-        "-r", "30", "-",
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=SIZE[0] * SIZE[1] * 3)
+    loop = [] if once else ["-stream_loop", "-1"]
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", *loop, "-re", "-i", path, "-an",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-vf", video_filter(), "-r", "30", "-"]
     frame_bytes = SIZE[0] * SIZE[1] * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=frame_bytes)
     try:
         while True:
             data = proc.stdout.read(frame_bytes)
             if len(data) < frame_bytes:
-                proberet = proc.poll()
-                buf = bytearray()
-                if proberet is None and not once:
-                    # loop the clip by restarting ffmpeg
-                    proc.terminate()
-                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=frame_bytes)
-                    continue
                 break
-            img = Image.frombuffer("RGB", SIZE, data, "raw", "RGB")
-            jpeg = encode_jpeg(img)
-            yield jpeg
+            yield encode_jpeg(Image.frombuffer("RGB", SIZE, data, "raw", "RGB", 0, 1))
             if once:
-                break
+                return
     finally:
-        proc.terminate()
+        proc.kill()
+        proc.wait()
+    if not once:
+        raise RuntimeError(f"ffmpeg could not play {path}")
 
 
 # --------------------------------------------------------------------------
@@ -498,41 +529,82 @@ def _font(size, bold=False):
 
 
 def _query_now_playing():
-    """Return "artist - song" of the playing MPRIS player, or None."""
+    """Return (title, artist, art url) of the playing MPRIS player, or None."""
     try:
         result = subprocess.run(
             ["playerctl", "--all-players", "metadata", "--format",
-             "{{status}}\x1f{{title}}\x1f{{artist}}"],
+             "{{status}}\x1f{{title}}\x1f{{artist}}\x1f{{mpris:artUrl}}"],
             capture_output=True, text=True, errors="replace", timeout=2
         )
     except (subprocess.SubprocessError, OSError):
         return None
     for line in result.stdout.splitlines():
         parts = [p.strip() for p in line.split("\x1f")]
-        if len(parts) == 3 and parts[0] == "Playing" and parts[2]:
-            return " - ".join(p for p in parts[1:] if p)
+        if len(parts) == 4 and parts[0] == "Playing" and parts[1]:
+            return tuple(parts[1:])
     return None
+
+
+def _load_art(url):
+    """Album cover from a file:// or http(s):// URL, or None."""
+    try:
+        if url.startswith("file://"):
+            source = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+        elif url.startswith(("http://", "https://")):
+            with urllib.request.urlopen(url, timeout=5) as r:
+                source = io.BytesIO(r.read(10 * 2**20))
+        else:
+            return None
+        return ImageOps.fit(Image.open(source).convert("RGB"), (320, 320), Image.LANCZOS)
+    except (OSError, ValueError):
+        return None
+
+
+def _text_font(text, size, bold=True):
+    """Font for song titles: CJK text needs its own."""
+    if any(ord(c) >= 0x2E80 for c in text):
+        try:
+            return ImageFont.truetype(_FONT_CJK, size)
+        except OSError:
+            pass
+    return _font(size, bold)
 
 
 class NowPlaying:
     """Polls the media player in a thread so rendering never waits on it."""
 
     def __init__(self):
-        self._text = None
+        self._song = None       # (title, artist, art url)
+        self._art = (None, None)    # (url, image)
         self._thread = None
 
-    def text(self):
+    def song(self):
         if self._thread is None:
-            self._text = _query_now_playing()
+            self._song = _query_now_playing()
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
-        return self._text
+        return self._song
+
+    def text(self):
+        song = self.song()
+        return " - ".join(p for p in song[:2] if p) if song else None
+
+    def art(self):
+        song, (url, image) = self.song(), self._art
+        return image if song and song[2] == url else None
+
+    def fetch_art(self):
+        song = self.song()
+        if song and song[2] != self._art[0]:
+            self._art = (song[2], _load_art(song[2]))
 
     def _loop(self):
         while True:
+            if D_LAYOUT == "music":
+                self.fetch_art()
             time.sleep(NOW_PLAYING_INTERVAL)
-            if D_NOW_PLAYING:
-                self._text = _query_now_playing()
+            if D_NOW_PLAYING or D_LAYOUT == "music":
+                self._song = _query_now_playing()
 
 
 class Header:
@@ -550,12 +622,7 @@ class Header:
             self._text = text
             self._since = now
 
-        font = _font(17, bold=True)
-        if any(ord(c) >= 0x2E80 for c in text):
-            try:
-                font = ImageFont.truetype(_FONT_CJK, 17)
-            except OSError:
-                pass
+        font = _text_font(text, 17)
 
         d = ImageDraw.Draw(img)
         avail = img.width - 2 * margin
@@ -601,7 +668,104 @@ def _bar(d, x, y, w, h, frac, color):
         )
 
 
+def _clock_text():
+    t = time.localtime()
+    return (time.strftime("%H:%M" if D_CLOCK_24H else "%I:%M", t), time.strftime("%S", t),
+            time.strftime("%a %d %b %Y", t))
+
+
+def _value(v, unit):
+    return "—" if v is None else f"{v:.0f}{unit}"
+
+
+def clock_frame(state, gpu_temp):
+    """Big clock, with the temperatures along the bottom."""
+    _header.scrolling = False
+    img = Image.new("RGB", SIZE, D_BG)
+    d = ImageDraw.Draw(img)
+    W, H = SIZE
+    hhmm, ss, date = _clock_text()
+    d.text((W / 2, 100), hhmm, font=_font(98, bold=True), fill=D_CLOCK, anchor="mm")
+    # seconds as a line that fills up over the minute
+    d.rectangle((30, 168, W - 30, 171), fill=D_BAR_TRACK)
+    d.rectangle((30, 168, 30 + (W - 60) * int(ss) / 59, 171), fill=D_SECONDS)
+    d.text((W / 2, 200), date, font=_font(21), fill=D_DATE, anchor="mm")
+    for x, label, v in ((W * 0.28, "CPU", state["cpu"]), (W * 0.72, "GPU", gpu_temp)):
+        d.text((x, 246), label, font=_font(13), fill=D_CARD_LABEL, anchor="mm")
+        d.text((x, 272), _value(v, "°"), font=_font(30, bold=True),
+               fill=_temp_color(v) if v is not None else D_MUTED, anchor="mm")
+    return img
+
+
+def gauges_frame(state, gpu_temp):
+    """Four rings: CPU and GPU temperature, load and memory."""
+    _header.scrolling = False
+    k = 3   # PIL doesn't antialias arcs: draw larger, then scale down
+    rings = Image.new("RGB", (SIZE[0] * k, SIZE[1] * k), D_BG)
+    rd = ImageDraw.Draw(rings)
+    ram = state["ram"]
+    cells = [("CPU", state["cpu"], "°", _temp_color(state["cpu"])),
+             ("GPU", gpu_temp, "°", _temp_color(gpu_temp)),
+             ("LOAD", state["load"], "%", D_ACCENT),
+             ("RAM", ram[2] * 100 if ram else None, "%", D_BAR)]
+    centers = [(SIZE[0] * x, SIZE[1] * y) for y in (0.26, 0.74) for x in (0.26, 0.74)]
+    r = 68
+    for (cx, cy), (_, v, _, color) in zip(centers, cells):
+        box = [c * k for c in (cx - r, cy - r, cx + r, cy + r)]
+        rd.arc(box, 135, 405, fill=D_BAR_TRACK, width=11 * k)
+        if v:
+            rd.arc(box, 135, 135 + 270 * min(max(v / 100, 0), 1), fill=color, width=11 * k)
+    img = rings.resize(SIZE, Image.LANCZOS)
+    d = ImageDraw.Draw(img)
+    for (cx, cy), (label, v, unit, _) in zip(centers, cells):
+        d.text((cx, cy - 2), _value(v, unit), font=_font(32, bold=True),
+               fill=D_CLOCK if v is not None else D_MUTED, anchor="mm")
+        d.text((cx, cy + 50), label, font=_font(14, bold=True), fill=D_CARD_LABEL, anchor="mm")
+    return img
+
+
+def _shorten(d, text, font, width):
+    if d.textlength(text, font=font) <= width:
+        return text
+    while text and d.textlength(text + "…", font=font) > width:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def music_frame(song, art):
+    """Album cover filling the panel, with the song on a strip below."""
+    _header.scrolling = False
+    W, H = SIZE
+    img = art.resize(SIZE) if art else Image.new("RGB", SIZE, D_CARD_BG)
+    d = ImageDraw.Draw(img)
+    top = H - 82
+    if not art:
+        # a pair of beamed notes, drawn since NotoSans has no music symbols
+        x, y = W // 2, top // 2
+        d.polygon([(x - 34, y - 48), (x + 44, y - 62), (x + 44, y - 42), (x - 34, y - 28)], fill=D_ACCENT)
+        for nx, ny in ((x - 34, y + 46), (x + 36, y + 32)):
+            d.rectangle((nx, y - 45, nx + 8, ny), fill=D_ACCENT)
+            d.ellipse((nx - 28, ny - 13, nx + 8, ny + 13), fill=D_ACCENT)
+    d.rectangle((0, top, W, H), fill=D_BG)
+    d.rectangle((0, top, W, top + 2), fill=D_ACCENT)
+    title, artist = song[:2]
+    f = _text_font(title, 23)
+    d.text((14, top + 28), _shorten(d, title, f, W - 28), font=f, fill=D_CLOCK, anchor="lm")
+    f = _text_font(artist, 17, bold=False)
+    d.text((14, top + 58), _shorten(d, artist, f, W - 28), font=f, fill=D_DATE, anchor="lm")
+    return img
+
+
 def monitor_frame(state, gpu_temp=None, vram=None):
+    if D_LAYOUT == "music":
+        song = _now_playing.song()
+        if song:
+            return music_frame(song, _now_playing.art())
+        return clock_frame(state, gpu_temp)     # nothing playing
+    if D_LAYOUT == "clock":
+        return clock_frame(state, gpu_temp)
+    if D_LAYOUT == "gauges":
+        return gauges_frame(state, gpu_temp)
     img = Image.new("RGB", SIZE, D_BG)
     d = ImageDraw.Draw(img)
     W = SIZE[0]
@@ -722,7 +886,8 @@ def daemonize():
         os.dup2(devnull, fd)
 
 
-def main():
+def parse_args():
+    """Command line on top of the config file (which this also applies)."""
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", help="JSON config file (see config_gui.py)")
     pre_args, _ = pre.parse_known_args()
@@ -744,34 +909,76 @@ def main():
                          "(needs playerctl)")
     ap.add_argument("--test", action="store_true", default=mode == "test",
                     help="generated test pattern")
-    ap.add_argument("--once", action="store_true", default=bool(cfg.get("once")),
+    ap.add_argument("--once", action=argparse.BooleanOptionalAction,
+                    default=bool(cfg.get("once")),
                     help="display a single frame")
     ap.add_argument("--refresh", type=float,
                     default=float(cfg.get("refresh", 1.0)),
                     help="monitor refresh (s)")
-    ap.add_argument("-d", "--daemon", action="store_true",
+    ap.add_argument("-d", "--daemon", action=argparse.BooleanOptionalAction,
                     default=bool(cfg.get("daemon")),
                     help="run in the background, detached from the terminal")
     args = ap.parse_args()
     if args.now_playing:
         globals()["D_NOW_PLAYING"] = True
+    args.needs_file = mode in ("image", "gif", "video")
+    return args
 
+
+def make_source(args):
+    if args.monitor:
+        return "monitor", stream_monitor(args.once, args.refresh)
+    if args.test:
+        return "static", stream_static(test_frame(), args.once)
+    if args.image is None and not (args.needs_file or args.gif or args.video):
+        return "static", stream_static(test_frame(), args.once)
+    if not args.image or not os.path.isfile(args.image):
+        print(f"no such file: {args.image}")
+        return "static", stream_static(message_frame("No file chosen"), args.once)
+    if args.gif:
+        return "gif", stream_gif(args.image, args.once)
+    if args.video:
+        return "video", stream_video(args.image, args.once)
+    return "static", stream_static(fit_media(Image.open(args.image)), args.once)
+
+
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns if path else None
+    except OSError:
+        return None
+
+
+def live_frames(args):
+    """Frames from the configured source, switching when the config file changes."""
+    seen = _mtime(args.config)
+    while True:
+        kind, source = make_source(args)
+        print(f"source={kind}")
+        reload = False
+        for jpeg in source:
+            yield jpeg
+            now = _mtime(args.config)
+            if now is None or now == seen:
+                continue
+            seen = now
+            try:
+                args = parse_args()
+            except (OSError, ValueError) as e:     # half-written or broken: keep going as we were
+                print(f"config not reloaded: {e}")
+                continue
+            reload = True
+            break
+        source.close()
+        if not reload:
+            return
+
+
+def main():
+    args = parse_args()
     if args.daemon:
         daemonize()
-
-    if args.monitor:
-        source = stream_monitor(args.once, args.refresh)
-        kind = "monitor"
-    elif args.gif and args.image:
-        source = stream_gif(args.image, args.once)
-        kind = "gif"
-    elif args.video and args.image:
-        source = stream_video(args.image, args.once)
-        kind = "video"
-    else:
-        img = test_frame() if (args.test or args.image is None) else Image.open(args.image)
-        source = stream_static(img, args.once)
-        kind = "static"
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # release the panel on the way out
 
     dev = usb.core.find(idVendor=VID, idProduct=PID)
     if dev is None:
@@ -779,12 +986,12 @@ def main():
 
     runner = LcdRunner(dev)
     runner.claim()
-    print(f"source={kind}, press Ctrl-C to stop")
+    print("press Ctrl-C to stop")
 
     try:
         runner.start_poller()
         n = 0
-        for jpeg in source:
+        for jpeg in live_frames(args):
             if jpeg is None:
                 n += 1
                 if args.once:

@@ -1097,6 +1097,15 @@ class MainWindow(QMainWindow):
         except ValueError as e:
             QMessageBox.warning(self, "Invalid values", str(e))
             return False
+        # keep settings this window doesn't show (layout, brightness, fit)
+        try:
+            with open(path) as f:
+                old = json.load(f)
+            for key, value in old.items():
+                if isinstance(value, dict) and isinstance(cfg.get(key), dict):
+                    cfg[key] = {**value, **cfg[key]}
+        except (OSError, ValueError, AttributeError):
+            pass
         try:
             with open(path, "w") as f:
                 json.dump(cfg, f, indent=2)
