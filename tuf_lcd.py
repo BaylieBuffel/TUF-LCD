@@ -36,6 +36,7 @@ Usage:
 """
 
 import argparse
+import glob
 import io
 import json
 import os
@@ -72,8 +73,8 @@ _FONT_CJK = "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"
 
 CPU_TEMP_DEVICE = "k10temp"
 CPU_TEMP_LABEL = "Tctl"
-GPU_TEMP_DEVICE = "nvidia"
-GPU_TEMP_LABEL = "gpu_temp"
+GPU_TEMP_DEVICE = "auto"    # auto, nvidia (nvidia-smi) or a hwmon name like amdgpu
+GPU_TEMP_LABEL = "edge"     # hwmon label, unused for auto and nvidia
 VRAM_TOTAL_PATH = "/sys/class/drm/card*/device/vram_total"
 VRAM_USED_PATH = "/sys/class/drm/card*/device/vram_used"
 
@@ -417,43 +418,56 @@ def _hwmon_input(device, label):
     return None
 
 
-def _vram_input(device="card0"):
-    """Read VRAM usage from AMD GPU mem_info."""
-    root = "/sys/class/drm"
+def _read(path):
     try:
-        for d in os.listdir(root):
-            if d.startswith("card") and device == "any":
-                card_path = os.path.join(root, d)
-            elif d == device:
-                card_path = os.path.join(root, d)
-            else:
-                continue
-            
-            mem_info_path = os.path.join(card_path, "mem_info")
-            if not os.path.isfile(mem_info_path):
-                continue
-            
-            try:
-                with open(mem_info_path) as f:
-                    lines = f.readlines()
-                
-                # mem_info format: total=VRAM+GDDR, used=used VRAM, ...
-                for line in lines:
-                    line = line.strip()
-                    if line.startswith("used="):
-                        parts = line.split("=")
-                        if len(parts) == 2:
-                            return int(parts[1].strip()) / (1024 ** 3)  # convert bytes to GiB
-            except (OSError, ValueError):
-                continue
-        
-        return None
+        with open(path) as f:
+            return f.read().strip()
     except OSError:
-        pass
-    return None
+        return None
 
 
-def _nvidia_gpu_temp(label="gpu_temp"):
+def _hwmon_gpu(device, label, root="/sys/class/hwmon"):
+    """(temperature °C, (used GiB, total GiB)) of a GPU with a hwmon driver.
+
+    Either part is None when unavailable. With several matching cards, such
+    as a Ryzen iGPU next to a graphics card, the one with most VRAM wins.
+    """
+    best, best_total = (None, None), -1
+    for base in sorted(glob.glob(os.path.join(root, "hwmon*"))):
+        if _read(os.path.join(base, "name")) != device:
+            continue
+        temp = None
+        for lab in glob.glob(os.path.join(base, "temp*_label")):
+            if _read(lab) == label:
+                value = _read(lab[:-len("_label")] + "_input")
+                temp = int(value) / 1000.0 if value else None
+        # amdgpu reports VRAM in bytes on the card's PCI device
+        total = int(_read(os.path.join(base, "device/mem_info_vram_total")) or 0)
+        used = _read(os.path.join(base, "device/mem_info_vram_used"))
+        vram = (int(used) / 2**30, total / 2**30) if used and total else None
+        if (temp is not None or vram) and total > best_total:
+            best, best_total = (temp, vram), total
+    return best
+
+
+def _nvidia_gpu():
+    temp = _nvidia_gpu_temp()
+    return temp, _nvidia_vram_usage() if temp is not None else None
+
+
+def gpu_stats(device=None, label=None):
+    """(temperature, (used GiB, total GiB)) of the configured GPU."""
+    device = device or GPU_TEMP_DEVICE
+    if device == "nvidia":
+        return _nvidia_gpu()
+    if device == "auto":
+        stats = _nvidia_gpu()
+        return stats if stats != (None, None) else _hwmon_gpu("amdgpu", "edge")
+    stats = _hwmon_gpu(device, label or GPU_TEMP_LABEL)
+    return stats if stats != (None, None) else _nvidia_gpu()
+
+
+def _nvidia_gpu_temp():
     """Read GPU temperature from NVIDIA driver using nvidia-smi (°C).
 
     Uses plain CSV (noheader) output because some nvidia-smi builds reject
@@ -852,7 +866,7 @@ def stream_monitor(once, refresh_interval):
         if now - last_t >= METRIC_INTERVAL:
             last_t = now
             last["cpu"] = _hwmon_input(CPU_TEMP_DEVICE, CPU_TEMP_LABEL)
-            gpu_temp = _nvidia_gpu_temp(GPU_TEMP_LABEL)
+            gpu_temp, vram = gpu_stats()
             try:
                 ncores = psutil.cpu_count()
                 last["load"] = min(os.getloadavg()[0] / ncores * 100, 100.0)
@@ -860,7 +874,6 @@ def stream_monitor(once, refresh_interval):
                 last["ram"] = (vm.used / 2**30, vm.total / 2**30, vm.percent / 100)
             except (OSError, AttributeError):
                 pass
-            vram = _nvidia_vram_usage()
         img = monitor_frame(last, gpu_temp, vram)
         yield encode_jpeg(img)
         if once:
