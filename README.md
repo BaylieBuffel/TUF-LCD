@@ -89,6 +89,17 @@ Open **TUF LCD** from your application menu, or run `tuf-lcd-gui`. Pick a mode, 
 the design, and press **Launch**. If the LCD is already running with this config, such as
 through `--autostart`, press **Save** instead: changes apply live.
 
+### Custom layouts
+
+The GUI's **Layouts** page picks what the monitor mode shows, and lets you make your own.
+Press **New** for an empty screen, or copy a built-in layout and change it. Drag elements to
+move them, and drag the corner to resize. **Insert** puts live values such as the time or a
+temperature into a text. Edits save automatically; **Use on LCD** switches to the layout.
+
+Each layout is a JSON file in the `layouts` folder, next to the scripts. To share one, copy
+its file into another `layouts` folder. For pictures to come along, put them in that folder
+too and use just the file name in the layout's `file` setting.
+
 ### Command line
 
 | Command | Shows |
@@ -128,12 +139,13 @@ are only in the file:
 
 | Setting | Values | Default |
 | --- | --- | --- |
-| `design.layout` | `dashboard`, `gauges`, `clock`, `music` | `dashboard` |
 | `display.brightness` | 0–100. Dims the picture, not the backlight | `100` |
 | `display.fit` | `cover` (crop), `contain` (bars), `stretch` | `cover` |
 
-For example, add `"layout": "gauges"` inside the `"design"` section. The `music` layout
-shows the album cover, and falls back to the clock when nothing is playing.
+For example, add `"fit": "contain"` inside the `"display"` section.
+
+`design.layout` is `dashboard`, `gauges`, `clock`, `music` or the name of a custom layout.
+The `music` layout shows the album cover, and falls back to the clock when nothing is playing.
 
 Changes apply as soon as you save the file, except those in the `device` section, which
 need a restart.
@@ -183,5 +195,7 @@ journalctl --user -u tuf-lcd -e
 | --- | --- |
 | `tuf_lcd.py` | Talks to the LCD and draws the frames |
 | `config_gui.py` | The GUI |
+| `layout_editor.py` | The GUI's layout editor |
+| `layouts/` | Your custom layouts, not tracked by git |
 | `tuf_config.json` | Template for new configs |
 | `install.sh` | Installer and uninstaller |

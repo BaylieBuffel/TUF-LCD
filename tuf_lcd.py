@@ -36,6 +36,7 @@ Usage:
 """
 
 import argparse
+import functools
 import glob
 import io
 import json
@@ -83,9 +84,13 @@ METRIC_INTERVAL = 1.0       # seconds between metric updates
 TEMP_GREEN = 65.0           # °C threshold for green text
 TEMP_ORANGE = 80.0          # °C threshold for orange text
 
+BUILTIN_LAYOUTS = ("dashboard", "gauges", "clock", "music")
+# custom layouts: one <name>.json each, made with config_gui.py
+LAYOUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "layouts")
+
 # monitor dashboard design (colors as RGB tuples, hex in config files)
 D_TITLE = "TUF LC III 360"
-D_LAYOUT = "dashboard"      # dashboard, gauges, clock or music
+D_LAYOUT = "dashboard"      # a BUILTIN_LAYOUTS name, or a file in LAYOUT_DIR
 D_NOW_PLAYING = True      # header shows "artist - song" while music plays
 D_CLOCK_24H = False
 D_BG = (13, 16, 22)
@@ -591,6 +596,7 @@ class NowPlaying:
         self._song = None       # (title, artist, art url)
         self._art = (None, None)    # (url, image)
         self._thread = None
+        self.wanted = False     # a custom layout shows the song
 
     def song(self):
         if self._thread is None:
@@ -614,10 +620,10 @@ class NowPlaying:
 
     def _loop(self):
         while True:
-            if D_LAYOUT == "music":
+            if D_LAYOUT == "music" or self.wanted:
                 self.fetch_art()
             time.sleep(NOW_PLAYING_INTERVAL)
-            if D_NOW_PLAYING or D_LAYOUT == "music":
+            if D_NOW_PLAYING or D_LAYOUT == "music" or self.wanted:
                 self._song = _query_now_playing()
 
 
@@ -746,6 +752,15 @@ def _shorten(d, text, font, width):
     return text.rstrip() + "…"
 
 
+def _draw_notes(d, x, y, k=1.0):
+    """A pair of beamed notes, drawn since NotoSans has no music symbols."""
+    d.polygon([(x - 34 * k, y - 48 * k), (x + 44 * k, y - 62 * k),
+               (x + 44 * k, y - 42 * k), (x - 34 * k, y - 28 * k)], fill=D_ACCENT)
+    for nx, ny in ((x - 34 * k, y + 46 * k), (x + 36 * k, y + 32 * k)):
+        d.rectangle((nx, y - 45 * k, nx + 8 * k, ny), fill=D_ACCENT)
+        d.ellipse((nx - 28 * k, ny - 13 * k, nx + 8 * k, ny + 13 * k), fill=D_ACCENT)
+
+
 def music_frame(song, art):
     """Album cover filling the panel, with the song on a strip below."""
     _header.scrolling = False
@@ -754,12 +769,7 @@ def music_frame(song, art):
     d = ImageDraw.Draw(img)
     top = H - 82
     if not art:
-        # a pair of beamed notes, drawn since NotoSans has no music symbols
-        x, y = W // 2, top // 2
-        d.polygon([(x - 34, y - 48), (x + 44, y - 62), (x + 44, y - 42), (x - 34, y - 28)], fill=D_ACCENT)
-        for nx, ny in ((x - 34, y + 46), (x + 36, y + 32)):
-            d.rectangle((nx, y - 45, nx + 8, ny), fill=D_ACCENT)
-            d.ellipse((nx - 28, ny - 13, nx + 8, ny + 13), fill=D_ACCENT)
+        _draw_notes(d, W // 2, top // 2)
     d.rectangle((0, top, W, H), fill=D_BG)
     d.rectangle((0, top, W, top + 2), fill=D_ACCENT)
     title, artist = song[:2]
@@ -770,7 +780,250 @@ def music_frame(song, art):
     return img
 
 
+# --------------------------------------------------------------------------
+# Custom layouts
+#
+# A layout is {"background": color, "elements": [...]}, drawn in order on a
+# 320x320 grid that is scaled to the panel. Colors are '#rrggbb', a design
+# color name ("accent", "text", ...) so the layout follows the palette, or
+# "cpu_temp" / "gpu_temp" for green/orange/red by temperature.
+# --------------------------------------------------------------------------
+
+GRID = 320
+METRICS = ("cpu", "gpu", "load", "ram", "vram")
+_COMMON = {"x": 100, "y": 100, "w": 120, "h": 40, "opacity": 100, "show": "always"}
+ELEMENT_DEFAULTS = {
+    "text": {**_COMMON, "text": "Text", "size": 24, "bold": False,
+             "align": "center", "color": "text"},
+    "bar": {**_COMMON, "h": 10, "metric": "cpu", "color": "bar", "track": "bar_track"},
+    "ring": {**_COMMON, "h": 120, "metric": "cpu", "color": "accent",
+             "track": "bar_track", "thickness": 11},
+    "box": {**_COMMON, "h": 80, "color": "card_bg", "radius": 10},
+    "image": {**_COMMON, "h": 120, "file": "", "fit": "cover"},
+    "art": {**_COMMON, "h": 120},
+}
+ELEMENT_CHOICES = {
+    "show": ("always", "playing", "idle"),      # idle: no music playing
+    "align": ("left", "center", "right"),
+    "metric": METRICS,
+    "fit": ("cover", "contain", "stretch"),
+}
+_SONG_FIELDS = ("header", "song", "artist")
+
+
+def clean_layout(data):
+    """Copy of a layout with every field present and of the right type.
+
+    Layout files get edited and shared by hand; what can't be used becomes
+    the default, so drawing never has to check.
+    """
+    data = data if isinstance(data, dict) else {}
+    elements = []
+    raw = data.get("elements")
+    for el in raw if isinstance(raw, list) else ():
+        kind = el.get("type") if isinstance(el, dict) else None
+        if not isinstance(kind, str) or kind not in ELEMENT_DEFAULTS:
+            continue
+        out = {"type": kind}
+        for key, default in ELEMENT_DEFAULTS[kind].items():
+            val = el.get(key, default)
+            if isinstance(default, bool):
+                val = bool(val)
+            elif isinstance(default, int):
+                low, high = {"x": (-2 * GRID, 2 * GRID), "y": (-2 * GRID, 2 * GRID),
+                             "opacity": (0, 100), "radius": (0, GRID)}.get(key, (1, 2 * GRID))
+                try:
+                    val = max(low, min(high, int(val)))
+                except (TypeError, ValueError, OverflowError):
+                    val = default
+            else:
+                val = str(val)
+                if key in ELEMENT_CHOICES and val not in ELEMENT_CHOICES[key]:
+                    val = default
+            out[key] = val
+        elements.append(out)
+    return {"background": str(data.get("background", "bg")), "elements": elements}
+
+
+def layout_path(name):
+    return os.path.join(LAYOUT_DIR, os.path.basename(name) + ".json")
+
+
+def list_layouts():
+    """Names of the custom layouts."""
+    try:
+        files = os.listdir(LAYOUT_DIR)
+    except OSError:
+        return []
+    names = (f[:-len(".json")] for f in files if f.endswith(".json") and f[0] != ".")
+    return sorted((n for n in names if n not in BUILTIN_LAYOUTS), key=str.lower)
+
+
+def read_layout(name):
+    with open(layout_path(name), encoding="utf-8") as f:
+        return clean_layout(json.load(f))
+
+
+def save_layout(name, layout):
+    """Write via a temp file: a running LCD may read it at any moment."""
+    os.makedirs(LAYOUT_DIR, exist_ok=True)
+    path = layout_path(name)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(layout, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+
+
+_layout_cache = (None, None, None)      # (name, mtime, layout)
+
+
+def _active_layout():
+    """The custom layout named by D_LAYOUT, re-read when its file changes."""
+    global _layout_cache
+    name, seen, layout = _layout_cache
+    if name != D_LAYOUT:
+        seen = layout = None
+    mtime = _mtime(layout_path(D_LAYOUT))
+    if name != D_LAYOUT or mtime != seen:
+        try:
+            layout = read_layout(D_LAYOUT)
+        except (OSError, ValueError) as e:      # broken edit: keep the last good one
+            print(f"layout {D_LAYOUT!r} not loaded: {e}")
+        _layout_cache = (D_LAYOUT, mtime, layout)
+    return layout
+
+
+@functools.lru_cache(maxsize=16)
+def _layout_image(path, _mtime_ns, size, fit):
+    """Picture scaled to size as RGBA, or None."""
+    try:
+        with Image.open(path) as src:
+            img = src.convert("RGBA")
+        if fit == "stretch":
+            return img.resize(size, Image.LANCZOS)
+        if fit == "contain":
+            return ImageOps.pad(img, size, Image.LANCZOS, color=(0, 0, 0, 0))
+        return ImageOps.fit(img, size, Image.LANCZOS)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
+def _layout_text(text, fields):
+    """Fill in {placeholders}; a missing reading shows as a dash, unit dropped."""
+    def fill(m):
+        if m[1] not in fields:
+            return m[0]
+        val = fields[m[1]]
+        return "—" if val is None else f"{val}{m[2] or ''}"
+    return re.sub(r"\{(\w+)\}(°C?|%)?", fill, text)
+
+
+def _layout_fields(values, ram, vram, song):
+    t = time.localtime()
+    clock, seconds, date = _clock_text()
+    fields = {k: None if v is None else f"{v:.0f}" for k, v in values.items()}
+    for key, pair in (("ram", ram), ("vram", vram)):
+        fields[key + "_used"] = f"{pair[0]:.1f}" if pair else None
+        fields[key + "_total"] = f"{pair[1]:.1f}" if pair else None
+    title, artist = song[:2] if song else ("", "")
+    fields.update(time=clock, seconds=seconds, date=date,
+                  ampm=time.strftime("%p", t), weekday=time.strftime("%A", t),
+                  day=time.strftime("%d", t), month=time.strftime("%B", t),
+                  year=time.strftime("%Y", t), song=title, artist=artist,
+                  header=" - ".join(p for p in (title, artist) if p) or D_TITLE)
+    return fields
+
+
+def _draw_element(img, el, box, k, color, values, fields, art):
+    d = ImageDraw.Draw(img)
+    x, y, w, h = box
+    kind = el["type"]
+    if kind == "text":
+        text = _layout_text(el["text"], fields)
+        font = _text_font(text, max(1, round(el["size"] * k)), el["bold"])
+        anchor, tx = {"left": ("lm", x), "center": ("mm", x + w / 2),
+                      "right": ("rm", x + w)}[el["align"]]
+        d.text((tx, y + h / 2), _shorten(d, text.replace("\n", " "), font, w), font=font,
+               fill=color(el["color"]), anchor=anchor)
+    elif kind == "bar":
+        d.rounded_rectangle((x, y, x + w, y + h), radius=h // 2, fill=color(el["track"]))
+        frac = min(max((values[el["metric"]] or 0) / 100, 0.0), 1.0)
+        if frac > 0:
+            d.rounded_rectangle((x, y, x + w * frac, y + h), radius=h // 2,
+                                fill=color(el["color"]))
+    elif kind == "ring":
+        aa = 3      # PIL doesn't antialias arcs: draw larger, then scale down
+        side = min(w, h)
+        frac = min(max((values[el["metric"]] or 0) / 100, 0.0), 1.0)
+        width = max(1, min(round(el["thickness"] * k * aa), side * aa // 2))
+        at = (x + (w - side) // 2, y + (h - side) // 2)
+        for name, sweep in (("track", 1.0), ("color", frac)):
+            if sweep > 0:
+                mask = Image.new("L", (side * aa, side * aa), 0)
+                ImageDraw.Draw(mask).arc((0, 0, side * aa - 1, side * aa - 1),
+                                         135, 135 + 270 * sweep, fill=255, width=width)
+                img.paste(color(el[name]), (*at, at[0] + side, at[1] + side),
+                          mask.resize((side, side), Image.LANCZOS))
+    elif kind == "box":
+        d.rounded_rectangle((x, y, x + w - 1, y + h - 1),
+                            radius=min(round(el["radius"] * k), w // 2, h // 2),
+                            fill=color(el["color"]))
+    elif kind == "image":
+        # relative paths are looked up next to the layout, handy for sharing
+        path = os.path.join(LAYOUT_DIR, os.path.expanduser(el["file"]))
+        pic = _layout_image(path, _mtime(path), (w, h), el["fit"]) if el["file"] else None
+        if pic:
+            img.paste(pic, (x, y), pic)
+    elif kind == "art":
+        if art:
+            img.paste(ImageOps.fit(art, (w, h), Image.LANCZOS), (x, y))
+        else:
+            d.rectangle((x, y, x + w - 1, y + h - 1), fill=D_CARD_BG)
+            _draw_notes(d, x + w // 2, y + h // 2, min(w, h) / 238)
+
+
+def layout_wants_song(layout):
+    return any(el["type"] == "art" or el["show"] != "always" or
+               any("{%s}" % f in el.get("text", "") for f in _SONG_FIELDS)
+               for el in layout["elements"])
+
+
+def custom_frame(layout, state, gpu_temp=None, vram=None, song=None, art=None):
+    """Draw a cleaned layout (see clean_layout)."""
+    _header.scrolling = False
+    ram = state["ram"]
+    values = {"cpu": state["cpu"], "gpu": gpu_temp, "load": state["load"],
+              "ram": ram[2] * 100 if ram else None,
+              "vram": vram[0] / vram[1] * 100 if vram and vram[1] > 0 else None}
+    fields = _layout_fields(values, ram, vram, song)
+
+    def color(name):
+        if name in ("cpu_temp", "gpu_temp"):
+            return _temp_color(values[name[:3]])
+        if name in _DESIGN_KEYS:
+            return globals()[_DESIGN_KEYS[name]]
+        return _hex_rgb(name, D_TEXT)
+
+    sx, sy = SIZE[0] / GRID, SIZE[1] / GRID
+    img = Image.new("RGB", SIZE, color(layout["background"]))
+    for el in layout["elements"]:
+        if el["show"] != "always" and (el["show"] == "playing") != bool(song):
+            continue
+        box = (round(el["x"] * sx), round(el["y"] * sy),
+               max(1, round(el["w"] * sx)), max(1, round(el["h"] * sy)))
+        target = img if el["opacity"] >= 100 else img.copy()
+        _draw_element(target, el, box, min(sx, sy), color, values, fields, art)
+        if target is not img:
+            img = Image.blend(img, target, el["opacity"] / 100)
+    return img
+
+
 def monitor_frame(state, gpu_temp=None, vram=None):
+    custom = None if D_LAYOUT in BUILTIN_LAYOUTS else _active_layout()
+    _now_playing.wanted = bool(custom) and layout_wants_song(custom)
+    if custom:
+        song = _now_playing.song() if _now_playing.wanted else None
+        return custom_frame(custom, state, gpu_temp, vram, song, _now_playing.art() if song else None)
     if D_LAYOUT == "music":
         song = _now_playing.song()
         if song:
