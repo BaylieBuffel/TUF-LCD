@@ -14,10 +14,8 @@ reverse-engineered from captures of the Windows driver.
 - The cooler's USB cable connected. `lsusb` should list `0b05:1c7b`.
 - Python 3.9 or newer, and libusb 1.0.
 - Optional: `ffmpeg` for videos, `playerctl` for the playing song, Noto Sans fonts,
-  and `nvidia-smi` (part of the NVIDIA driver) for GPU temperature and VRAM.
-
-**GPU stats on the LCD currently work with NVIDIA cards only.** With other cards the
-GPU temperature shows `—` and the VRAM bar is hidden.
+  and `nvidia-smi` (part of the NVIDIA driver) for NVIDIA GPU temperature and VRAM.
+  AMD GPUs need nothing extra.
 
 ## Install
 
@@ -159,6 +157,10 @@ grep . /sys/class/hwmon/hwmon*/name /sys/class/hwmon/hwmon*/temp*_label
 ```
 
 Common values are `k10temp` / `Tctl` (AMD) and `coretemp` / `Package id 0` (Intel).
+
+**GPU temperature is missing or from the wrong GPU**: set the GPU device on the GUI's
+Monitor page. `auto` uses an NVIDIA card if there is one, and otherwise the AMD GPU with the
+most VRAM. Use `nvidia` or `amdgpu` to choose one. The label for `amdgpu` is normally `edge`.
 
 **Text is tiny**: the font files weren't found. Set `monitor.font` and `monitor.font_bold`
 to `.ttf` files that exist.

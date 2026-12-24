@@ -14,6 +14,7 @@ import copy
 import json
 import os
 import sys
+import threading
 
 from PySide6.QtCore import QPointF, QProcess, QRegularExpression, Qt, QTimer
 from PySide6.QtGui import (
@@ -383,6 +384,8 @@ class MainWindow(QMainWindow):
         self.proc = None
         self._running = False
         self._suppress = False
+        self._gpu_temp = None
+        self._gpu_thread = None
 
         central = QWidget()
         central.setObjectName("page")
@@ -806,6 +809,8 @@ class MainWindow(QMainWindow):
         form.addRow("GPU device", self.gpu_device)
         form.addRow("GPU label", self.gpu_label)
         v1.addLayout(form)
+        v1.addWidget(self._hint(
+            "GPU device: auto, nvidia or amdgpu. The GPU label only matters for amdgpu."))
         outer.addWidget(card1)
 
         row = QHBoxLayout()
@@ -1258,12 +1263,10 @@ class MainWindow(QMainWindow):
                                        tuf_lcd.CPU_TEMP_DEVICE,
                                        self.cpu_label.text().strip() or
                                        tuf_lcd.CPU_TEMP_LABEL)
-            gpu = tuf_lcd._hwmon_input(self.gpu_device.text().strip() or
-                                       tuf_lcd.GPU_TEMP_DEVICE,
-                                       self.gpu_label.text().strip() or
-                                       tuf_lcd.GPU_TEMP_LABEL)
         except Exception:
-            cpu, gpu = None, None
+            cpu = None
+        self._sample_gpu()
+        gpu = self._gpu_temp
 
         self.temp_big.setText("—" if cpu is None else f"{cpu:.0f}")
         vals = self.spark._values
@@ -1276,7 +1279,22 @@ class MainWindow(QMainWindow):
                 "—" if val is None else f"{val:.0f}"
                 + ("%" if key == "load" else "°C"))
         if ram:
-            self.metric_labels["ram"].setText(f"{ram[2]:.0f}%")
+            self.metric_labels["ram"].setText(f"{ram[2] * 100:.0f}%")
+
+    def _sample_gpu(self):
+        """Read the GPU in a thread: nvidia-smi can take long enough to stutter."""
+        if self._gpu_thread is not None and self._gpu_thread.is_alive():
+            return
+        device, label = self.gpu_device.text().strip(), self.gpu_label.text().strip()
+
+        def work():
+            try:
+                self._gpu_temp = tuf_lcd.gpu_stats(device, label)[0]
+            except Exception:
+                self._gpu_temp = None
+
+        self._gpu_thread = threading.Thread(target=work, daemon=True)
+        self._gpu_thread.start()
 
     def _probe_device(self):
         try:

@@ -21,7 +21,7 @@
   "monitor": {
     "cpu_device": "k10temp",
     "cpu_label": "Tctl",
-    "gpu_device": "amdgpu",
+    "gpu_device": "auto",
     "gpu_label": "edge",
     "metric_interval": 1.0,
     "temp_green": 45.0,
